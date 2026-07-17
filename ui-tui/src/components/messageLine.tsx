@@ -3,7 +3,7 @@ import { memo, useState } from 'react'
 
 import { TERMUX_TUI_MODE } from '../config/env.js'
 import { LONG_MSG } from '../config/limits.js'
-import { hasLeadGap } from '../domain/blockLayout.js'
+import { blockRenders, hasLeadGap } from '../domain/blockLayout.js'
 import { sectionMode } from '../domain/details.js'
 import { userDisplay } from '../domain/messages.js'
 import { ROLE } from '../domain/roles.js'
@@ -17,7 +17,7 @@ import {
   stripAnsi
 } from '../lib/text.js'
 import type { Theme } from '../theme.js'
-import type { ActiveTool, DetailsMode, Msg, SectionVisibility } from '../types.js'
+import type { ActiveTool, ActivityItem, DetailsMode, Msg, SectionVisibility } from '../types.js'
 
 import { Md } from './markdown.js'
 import { StreamingMd } from './streamingMarkdown.js'
@@ -28,6 +28,7 @@ import { TodoPanel } from './todoPanel.js'
 const SYSTEM_COLLAPSE_CHARS = 400
 
 export const MessageLine = memo(function MessageLine({
+  activity = [],
   cols,
   compact,
   detailsMode = 'collapsed',
@@ -48,7 +49,6 @@ export const MessageLine = memo(function MessageLine({
   // `tools` is hidden — exactly the empty-Box bug Copilot caught.
   const thinkingMode = sectionMode('thinking', detailsMode, sections, detailsModeCommandOverride)
   const toolsMode = sectionMode('tools', detailsMode, sections, detailsModeCommandOverride)
-  const activityMode = sectionMode('activity', detailsMode, sections, detailsModeCommandOverride)
   const thinking = msg.thinking?.trim() ?? ''
 
   // One blank line above this block iff it opens a new visual group relative
@@ -74,10 +74,16 @@ export const MessageLine = memo(function MessageLine({
     )
   }
 
-  if (msg.kind === 'trail' && (msg.tools?.length || tools.length || thinking)) {
-    return thinkingMode !== 'hidden' || toolsMode !== 'hidden' || activityMode !== 'hidden' ? (
+  if (msg.kind === 'trail' && (msg.tools?.length || tools.length || thinking || activity.length)) {
+    const renders = blockRenders(
+      { ...msg, activity, ...(tools.length ? { tools: tools.map(tool => tool.name) } : {}) },
+      { commandOverride: detailsModeCommandOverride, detailsMode, sections }
+    )
+
+    return renders ? (
       <Box flexDirection="column" marginTop={leadGap ? 1 : 0}>
         <ToolTrail
+          activity={activity}
           commandOverride={detailsModeCommandOverride}
           detailsMode={detailsMode}
           reasoning={thinking}
@@ -243,6 +249,7 @@ export const shouldShowResponseSeparator = (msg: Msg, showDetails: boolean): boo
   msg.role === 'assistant' && showDetails && /\S/.test(msg.text)
 
 interface MessageLineProps {
+  activity?: ActivityItem[]
   cols: number
   compact?: boolean
   detailsMode?: DetailsMode

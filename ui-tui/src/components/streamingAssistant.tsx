@@ -6,7 +6,7 @@ import { toggleTodoCollapsed, useTurnSelector } from '../app/turnStore.js'
 import { $uiState } from '../app/uiStore.js'
 import { blockRenders } from '../domain/blockLayout.js'
 import { appendToolShelfMessage } from '../lib/liveProgress.js'
-import type { ActiveTool, DetailsMode, Msg, SectionVisibility } from '../types.js'
+import type { ActiveTool, ActivityItem, DetailsMode, Msg, SectionVisibility } from '../types.js'
 
 import { MessageLine } from './messageLine.js'
 import { TodoPanel } from './todoPanel.js'
@@ -15,6 +15,7 @@ const groupedSegments = (segments: Msg[]): Msg[] =>
   segments.reduce<Msg[]>((acc, msg) => appendToolShelfMessage(acc, msg), [])
 
 interface LiveBlock {
+  activity?: ActivityItem[]
   isStreaming?: boolean
   key: string
   msg: Msg
@@ -35,9 +36,10 @@ export const StreamingAssistant = memo(function StreamingAssistant({
   const streamPendingTools = useTurnSelector(state => state.streamPendingTools)
   const streaming = useTurnSelector(state => state.streaming)
   const activeTools = useTurnSelector(state => state.tools)
+  const activity = useTurnSelector(state => state.activity)
   const showStreamingArea = Boolean(streaming)
 
-  if (!progress.showProgressArea && !showStreamingArea && !activeTools.length) {
+  if (!progress.showProgressArea && !showStreamingArea && !activeTools.length && !activity.length) {
     return null
   }
 
@@ -48,8 +50,13 @@ export const StreamingAssistant = memo(function StreamingAssistant({
   // flushes into a settled segment.
   const blocks: LiveBlock[] = groupedSegments(streamSegments).map((msg, i) => ({ key: `seg:${i}`, msg }))
 
-  if (activeTools.length) {
-    blocks.push({ key: 'active-tools', msg: { kind: 'trail', role: 'system', text: '' }, tools: activeTools })
+  if (activeTools.length || activity.length) {
+    blocks.push({
+      activity,
+      key: 'live-progress',
+      msg: { kind: 'trail', role: 'system', text: '' },
+      tools: activeTools
+    })
   }
 
   if (showStreamingArea) {
@@ -70,6 +77,7 @@ export const StreamingAssistant = memo(function StreamingAssistant({
       {blocks.map(block => {
         const node = (
           <MessageLine
+            activity={block.activity}
             cols={cols}
             compact={compact}
             detailsMode={detailsMode}
@@ -89,7 +97,7 @@ export const StreamingAssistant = memo(function StreamingAssistant({
         // (active tools live in the prop, so fold them into the check).
         const checkMsg = block.tools?.length ? { ...block.msg, tools: block.tools.map(tool => tool.name) } : block.msg
 
-        if (blockRenders(checkMsg, detailsCtx)) {
+        if (blockRenders({ ...checkMsg, activity: block.activity }, detailsCtx)) {
           prev = block.msg
         }
 

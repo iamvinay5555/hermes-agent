@@ -1,4 +1,4 @@
-import type { DetailsMode, Msg, SectionVisibility } from '../types.js'
+import type { ActivityItem, DetailsMode, Msg, SectionVisibility } from '../types.js'
 
 import { sectionMode } from './details.js'
 
@@ -108,7 +108,10 @@ const trailAllHidden = (ctx: DetailsCtx): boolean =>
  * default/collapsed modes content-bearing trails always render, so this is a
  * no-op there.
  */
-export const blockRenders = (msg: Pick<Msg, 'kind' | 'thinking' | 'todos' | 'tools'>, ctx: DetailsCtx): boolean => {
+export const blockRenders = (
+  msg: Pick<Msg, 'kind' | 'thinking' | 'todos' | 'tools'> & { activity?: ActivityItem[] },
+  ctx: DetailsCtx
+): boolean => {
   if (msg.kind !== 'trail') {
     return true
   }
@@ -117,11 +120,18 @@ export const blockRenders = (msg: Pick<Msg, 'kind' | 'thinking' | 'todos' | 'too
     return true
   }
 
-  if (!(msg.tools?.length || msg.thinking?.trim())) {
-    return false
-  }
+  const thinkingVisible =
+    Boolean(msg.thinking?.trim()) && sectionMode('thinking', ctx.detailsMode, ctx.sections, ctx.commandOverride) !== 'hidden'
 
-  return !trailAllHidden(ctx)
+  const toolsVisible =
+    Boolean(msg.tools?.length) && sectionMode('tools', ctx.detailsMode, ctx.sections, ctx.commandOverride) !== 'hidden'
+
+  const activityVisible =
+    Boolean(msg.activity?.length) && sectionMode('activity', ctx.detailsMode, ctx.sections, ctx.commandOverride) !== 'hidden'
+
+  const activityBackstop = trailAllHidden(ctx) && Boolean(msg.activity?.some(item => item.tone !== 'info'))
+
+  return thinkingVisible || toolsVisible || activityVisible || activityBackstop
 }
 
 /**
