@@ -30,10 +30,16 @@ import logging
 import re
 import inspect
 import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Literal, Optional, cast
 
-from agent.memory_provider import MemoryProvider
+from agent.memory_provider import (
+    MemoryActivity,
+    MemoryActivityCallback,
+    MemoryActivityContext,
+    MemoryProvider,
+)
 from agent.skill_commands import extract_user_instruction_from_skill_message
 from tools.registry import tool_error
 
@@ -378,6 +384,115 @@ class MemoryManager:
         # _submit_background() and the sync_all/queue_prefetch_all rationale.
         self._sync_executor: Optional[ThreadPoolExecutor] = None
         self._sync_executor_lock = threading.Lock()
+        self._activity_callback: Optional[MemoryActivityCallback] = None
+        self._activity_turn_id = ""
+        self._activity_session_id = ""
+
+    def set_activity_callback(
+        self, callback: Optional[MemoryActivityCallback]
+    ) -> None:
+        if callback is not None and not callable(callback):
+            raise TypeError("activity callback must be callable or None")
+        self._activity_callback = callback
+        for provider in self._providers:
+            if self._provider_supports_activity(provider):
+                provider.set_activity_callback(self._callback_for_provider(provider))
+
+    def _callback_for_provider(self, provider: MemoryProvider):
+        if self._activity_callback is None:
+            return None
+
+        def _forward(activity: Any) -> None:
+            callback = self._activity_callback
+            if callback is None:
+                return
+            if isinstance(activity, MemoryActivity):
+                normalized = activity
+            else:
+                data = activity if isinstance(activity, dict) else {}
+                normalized = MemoryActivity(
+                    operation_id=str(data.get("operation_id") or self.mint_operation_id()),
+                    turn_id=str(data.get("turn_id") or self.turn_id()),
+                    provider=provider.name,
+                    operation=data.get("operation", "recall"),
+                    phase=data.get("phase", "started"),
+                    session_id=str(data.get("session_id") or self._activity_session_id),
+                    status=data.get("status"),
+                    error_category=data.get("error_category"),
+                    latency_ms=data.get("latency_ms"),
+                    recalled_count=data.get("recalled_count"),
+                    created=data.get("created"),
+                    reinforced=data.get("reinforced"),
+                )
+            try:
+                callback(normalized)
+            except Exception:
+                # Provider callback errors may embed private memory/query data.
+                logger.debug("memory activity callback failed (details suppressed)")
+
+        return _forward
+
+    @staticmethod
+    def _provider_supports_activity(provider: MemoryProvider) -> bool:
+        if provider.name == "builtin":
+            return False
+        setter = getattr(type(provider), "set_activity_callback", None)
+        return setter is not None and setter is not MemoryProvider.set_activity_callback
+
+    def mint_operation_id(self) -> str:
+        return str(uuid.uuid4())
+
+    def mint_turn_id(self) -> str:
+        return str(uuid.uuid4())
+
+    def begin_turn(self, *, session_id: str = "") -> str:
+        self._activity_turn_id = self.mint_turn_id()
+        self._activity_session_id = session_id
+        return self._activity_turn_id
+
+    def turn_id(self) -> str:
+        if not self._activity_turn_id:
+            self.begin_turn(session_id=self._activity_session_id)
+        return self._activity_turn_id
+
+    def _activity_context(self, *, session_id: str, operation_id: str) -> MemoryActivityContext:
+        if not self._activity_turn_id or session_id != self._activity_session_id:
+            self.begin_turn(session_id=session_id)
+        return MemoryActivityContext(
+            operation_id=operation_id,
+            turn_id=self.turn_id(),
+            session_id=session_id,
+        )
+
+    def _emit_activity(
+        self,
+        *,
+        operation: Literal["recall", "observe"],
+        phase: Literal["started", "completed", "failed"],
+        status=None,
+        **fields,
+    ) -> None:
+        callback = self._activity_callback
+        if callback is None:
+            return
+        activity = MemoryActivity(
+            operation_id=fields.pop("operation_id", self.mint_operation_id()),
+            turn_id=self.turn_id(),
+            provider=fields.pop(
+                "provider",
+                next((p.name for p in self._providers if p.name != "builtin"), "memory"),
+            ),
+            operation=cast(Literal["recall", "observe"], operation),
+            phase=cast(Literal["started", "completed", "failed"], phase),
+            session_id=self._activity_session_id,
+            status=status,
+            **fields,
+        )
+        try:
+            callback(activity)
+        except Exception:
+            # Callback errors may accidentally embed private memory/query data.
+            logger.debug("memory activity callback failed (details suppressed)")
 
     # -- Registration --------------------------------------------------------
 
@@ -406,6 +521,8 @@ class MemoryManager:
             self._has_external = True
 
         self._providers.append(provider)
+        if self._provider_supports_activity(provider):
+            provider.set_activity_callback(self._callback_for_provider(provider))
 
         # Core tool names are reserved — a memory provider must never register
         # a tool that shadows a built-in (e.g. ``clarify``, ``delegate_task``).
@@ -508,6 +625,7 @@ class MemoryManager:
         Returns merged context text labeled by provider. Empty providers
         are skipped. Failures in one provider don't block others.
         """
+        self.begin_turn(session_id=session_id)
         clean_query = self._strip_skill_scaffolding(query)
         if not clean_query:
             return ""
@@ -535,7 +653,13 @@ class MemoryManager:
 
         def _run() -> None:
             try:
-                result_box["value"] = provider.prefetch(query, session_id=session_id) or ""
+                kwargs: Dict[str, Any] = {"session_id": session_id}
+                if self._provider_accepts_keyword(provider.prefetch, "activity_context"):
+                    kwargs["activity_context"] = self._activity_context(
+                        session_id=session_id,
+                        operation_id=self.mint_operation_id(),
+                    )
+                result_box["value"] = provider.prefetch(query, **kwargs) or ""
             except Exception as exc:  # pragma: no cover - re-raised by caller
                 error_box["value"] = exc
 
@@ -604,6 +728,19 @@ class MemoryManager:
     # -- Sync ----------------------------------------------------------------
 
     @staticmethod
+    def _provider_accepts_keyword(method: Callable[..., Any], keyword: str) -> bool:
+        try:
+            signature = inspect.signature(method)
+        except (TypeError, ValueError):
+            return False
+        if any(
+            parameter.kind == inspect.Parameter.VAR_KEYWORD
+            for parameter in signature.parameters.values()
+        ):
+            return True
+        return keyword in signature.parameters
+
+    @staticmethod
     def _provider_sync_accepts_messages(provider: MemoryProvider) -> bool:
         """Return whether sync_turn accepts a messages keyword."""
         try:
@@ -652,19 +789,15 @@ class MemoryManager:
         def _run() -> None:
             for provider in providers:
                 try:
+                    kwargs: Dict[str, Any] = {"session_id": session_id}
                     if messages is not None and self._provider_sync_accepts_messages(provider):
-                        provider.sync_turn(
-                            user_content,
-                            assistant_content,
+                        kwargs["messages"] = messages
+                    if self._provider_accepts_keyword(provider.sync_turn, "activity_context"):
+                        kwargs["activity_context"] = self._activity_context(
                             session_id=session_id,
-                            messages=messages,
+                            operation_id=self.mint_operation_id(),
                         )
-                    else:
-                        provider.sync_turn(
-                            user_content,
-                            assistant_content,
-                            session_id=session_id,
-                        )
+                    provider.sync_turn(user_content, assistant_content, **kwargs)
                 except Exception as e:
                     logger.warning(
                         "Memory provider '%s' sync_turn failed: %s",

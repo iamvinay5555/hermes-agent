@@ -27,6 +27,7 @@ from gateway.stream_events import (
     Commentary,
     GatewayNotice,
     LongToolHint,
+    MemoryActivity,
     MessageChunk,
     MessageStop,
     StreamEvent,
@@ -74,6 +75,8 @@ class GatewayEventDispatcher:
         preview_max_len: int = 40,
         on_long_tool: Optional[Callable[[LongToolHint], None]] = None,
         on_notice: Optional[Callable[[GatewayNotice], None]] = None,
+        memory_activity_enabled: bool = False,
+        on_memory_activity: Optional[Callable[[MemoryActivity], None]] = None,
     ) -> None:
         self.adapter = adapter
         self.sink = sink
@@ -82,6 +85,8 @@ class GatewayEventDispatcher:
         self.preview_max_len = preview_max_len
         self._on_long_tool = on_long_tool
         self._on_notice = on_notice
+        self._memory_activity_enabled = memory_activity_enabled
+        self._on_memory_activity = on_memory_activity
         # "new" mode dedup — only report when the tool changes.
         self._last_tool: Optional[str] = None
 
@@ -116,6 +121,11 @@ class GatewayEventDispatcher:
         if isinstance(event, ToolCallFinished):
             # Default: no chrome on completion (matches today — the gateway only
             # rendered "started" events).  Completion drives onboarding hints.
+            return
+
+        if isinstance(event, MemoryActivity):
+            if self._memory_activity_enabled and self._on_memory_activity is not None:
+                self._on_memory_activity(event)
             return
 
         if isinstance(event, LongToolHint):

@@ -145,6 +145,35 @@ class GatewayNotice:
     extra: Dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class MemoryActivity:
+    """Sanitized presentation-only memory lifecycle event."""
+
+    operation_id: str
+    turn_id: str
+    provider: str
+    operation: str
+    phase: str
+    session_id: str
+    status: Optional[str] = None
+    error_category: Optional[str] = None
+    latency_ms: Optional[float] = None
+    recalled_count: Optional[int] = None
+    created: Optional[int] = None
+    reinforced: Optional[int] = None
+
+
+_MEMORY_ACTIVITY_FIELDS = {
+    "operation_id", "turn_id", "provider", "operation", "phase", "session_id",
+    "status", "error_category", "latency_ms", "recalled_count", "created", "reinforced",
+}
+
+
+def sanitize_memory_activity_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Explicit allowlist: unknown/provider-private fields never cross transport."""
+    return {key: payload[key] for key in _MEMORY_ACTIVITY_FIELDS if key in payload}
+
+
 # Union of every event the consumer's dispatcher accepts.  Kept explicit (rather
 # than a marker base class) so a missing ``case`` in an exhaustive match is a
 # visible type error rather than a silent fall-through.
@@ -156,6 +185,7 @@ StreamEvent = Union[
     ToolCallFinished,
     LongToolHint,
     GatewayNotice,
+    MemoryActivity,
 ]
 
 
@@ -167,5 +197,7 @@ __all__ = [
     "ToolCallFinished",
     "LongToolHint",
     "GatewayNotice",
+    "MemoryActivity",
+    "sanitize_memory_activity_payload",
     "StreamEvent",
 ]

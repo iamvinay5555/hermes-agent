@@ -665,6 +665,24 @@ export type GatewayEvent =
       type: 'moa.reference'
     }
   | { payload?: { aggregator?: string }; session_id?: string; type: 'moa.aggregating' }
+  | {
+      payload: {
+        operation_id: string
+        turn_id: string
+        provider: string
+        operation: 'observe' | 'recall'
+        phase: 'completed' | 'failed' | 'started'
+        session_id: string
+        status?: 'buffered' | 'changed' | 'degraded' | 'no_change' | 'ok'
+        error_category?: 'auth' | 'invalid_response' | 'timeout' | 'unavailable' | 'unknown'
+        latency_ms?: number
+        recalled_count?: number
+        created?: number
+        reinforced?: number
+      }
+      session_id?: string
+      type: 'memory.activity'
+    }
   | { payload: { name?: string; preview?: string }; session_id?: string; type: 'tool.progress' }
   | { payload: { name?: string }; session_id?: string; type: 'tool.generating' }
   | {

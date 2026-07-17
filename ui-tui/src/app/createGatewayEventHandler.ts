@@ -78,6 +78,36 @@ const normalizeSubagentStatus = (status: unknown, fallback: SubagentStatus): Sub
   return KNOWN_SUBAGENT_STATUSES.has(normalized) ? normalized : fallback
 }
 
+type MemoryActivityPayload = Extract<GatewayEvent, { type: 'memory.activity' }>['payload']
+
+const memoryActivityPresentation = (payload: MemoryActivityPayload): [string, 'info' | 'warn'] => {
+  const provider = payload.provider || 'memory'
+  const elapsed = payload.latency_ms == null ? '' : ` · ${Math.round(payload.latency_ms)}ms`
+
+  if (payload.phase === 'started') {
+    return [`${provider} ${payload.operation === 'recall' ? 'recalling' : 'observing'} memory…`, 'info']
+  }
+
+  if (payload.phase === 'failed' || payload.status === 'degraded') {
+    return [`${provider} memory ${payload.operation} unavailable · ${payload.error_category ?? 'unknown'}${elapsed}`, 'warn']
+  }
+
+  if (payload.operation === 'recall') {
+    const count = payload.recalled_count ?? 0
+
+    return [`${provider} recalled ${count} ${count === 1 ? 'memory' : 'memories'}${elapsed}`, 'info']
+  }
+
+  if (payload.status === 'buffered') {
+    return [`${provider} queued this turn for memory${elapsed}`, 'info']
+  }
+
+  return [
+    `${provider} memory ${payload.status ?? 'no_change'} · ${payload.created ?? 0} new · ${payload.reinforced ?? 0} reinforced${elapsed}`,
+    'info'
+  ]
+}
+
 export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev: GatewayEvent) => void {
   const { rpc } = ctx.gateway
   const { STARTUP_RESUME_ID, newSession, recoverSidRef, resumeById, setCatalog } = ctx.session
@@ -90,6 +120,21 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
   let pendingThinkingStatus = ''
   let thinkingStatusTimer: null | ReturnType<typeof setTimeout> = null
   let startupPromptSubmitted = false
+  let messageCompleted = false
+  const pendingObserveCompletions = new Map<string, MemoryActivityPayload>()
+
+  const showMemoryActivity = (payload: MemoryActivityPayload) => {
+    const [text, tone] = memoryActivityPresentation(payload)
+    turnController.pushActivity(text, tone)
+  }
+
+  const flushPendingObserveCompletions = () => {
+    for (const payload of pendingObserveCompletions.values()) {
+      showMemoryActivity(payload)
+    }
+
+    pendingObserveCompletions.clear()
+  }
 
   // Request IDs of clarify prompts we've already flushed to the transcript as
   // an abandoned-prompt record, so the tool.complete and message.complete
@@ -456,6 +501,8 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
 
       case 'message.start':
         resetAgentsNudgeTurnState()
+        messageCompleted = false
+        pendingObserveCompletions.clear()
         turnController.startMessage()
 
         return
@@ -702,6 +749,19 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
         // Spinner/status transition only — the aggregator's response follows
         // through the normal message stream. No committed transcript entry.
         return
+      case 'memory.activity': {
+        const payload = ev.payload
+
+        if (payload.operation === 'observe' && payload.phase !== 'started' && !messageCompleted) {
+          pendingObserveCompletions.set(payload.operation_id, payload)
+
+          return
+        }
+
+        showMemoryActivity(payload)
+
+        return
+      }
 
       case 'tool.progress':
         if (ev.payload?.preview && ev.payload.name) {
@@ -962,6 +1022,8 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
         }
 
         setStatus('ready')
+        messageCompleted = true
+        flushPendingObserveCompletions()
 
         if (ev.payload?.usage) {
           patchUiState(state => ({ ...state, usage: { ...state.usage, ...ev.payload!.usage } }))

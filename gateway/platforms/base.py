@@ -2425,6 +2425,9 @@ class BasePlatformAdapter(ABC):
         # deliveries generation-aware and avoid stale runs clearing callbacks
         # registered by a fresher run for the same session.
         self._post_delivery_callbacks: Dict[str, Any] = {}
+        # Truthful final-delivery hooks are distinct from the legacy finally
+        # callbacks above: they fire only after user-visible delivery succeeds.
+        self._delivery_success_callbacks: Dict[str, Any] = {}
         self._expected_cancelled_tasks: set[asyncio.Task] = set()
         self._busy_session_handler: Optional[Callable[[MessageEvent, str], Awaitable[bool]]] = None
         # Optional authorization check, registered by GatewayRunner. Used by
@@ -4086,6 +4089,73 @@ class BasePlatformAdapter(ABC):
         self._post_delivery_callbacks.pop(session_key, None)
         return entry if callable(entry) else None
 
+    def register_delivery_success_callback(
+        self,
+        session_key: str,
+        callback: Callable,
+        *,
+        generation: int | None = None,
+    ) -> None:
+        """Register a callback that fires only after proven final delivery."""
+        if not session_key or not callable(callback):
+            return
+        callbacks = getattr(self, "_delivery_success_callbacks", None)
+        if callbacks is None:
+            callbacks = {}
+            self._delivery_success_callbacks = callbacks
+        entry = (int(generation), callback) if generation is not None else callback
+        callbacks[session_key] = entry
+
+    def pop_delivery_success_callback(
+        self,
+        session_key: str,
+        *,
+        generation: int | None = None,
+    ) -> Callable | None:
+        if not session_key:
+            return None
+        callbacks = getattr(self, "_delivery_success_callbacks", None)
+        if not callbacks:
+            return None
+        entry = callbacks.get(session_key)
+        if entry is None:
+            return None
+        if isinstance(entry, tuple) and len(entry) == 2:
+            entry_generation, callback = entry
+            if generation is not None and int(entry_generation) != int(generation):
+                return None
+            self._delivery_success_callbacks.pop(session_key, None)
+            return callback if callable(callback) else None
+        if generation is not None:
+            return None
+        self._delivery_success_callbacks.pop(session_key, None)
+        return entry if callable(entry) else None
+
+    async def _finish_delivery_success_callback(
+        self,
+        session_key: str,
+        *,
+        generation: int | None,
+        delivered: bool,
+    ) -> None:
+        """Pop the one-shot callback and invoke it only for successful delivery."""
+        callback = self.pop_delivery_success_callback(
+            session_key,
+            generation=generation,
+        )
+        if not delivered or not callable(callback):
+            return
+        try:
+            result = callback()
+            if inspect.isawaitable(result):
+                await asyncio.wait_for(
+                    result,
+                    timeout=_POST_DELIVERY_CALLBACK_TIMEOUT_SECONDS,
+                )
+        except (asyncio.TimeoutError, Exception):
+            # Callback failures may embed private response or memory material.
+            logger.debug("Delivery-success callback failed (details suppressed)")
+
     # ── Processing lifecycle hooks ──────────────────────────────────────────
     # Subclasses override these to react to message processing events
     # (e.g. Discord adds 👀/✅/❌ reactions).
@@ -5229,6 +5299,16 @@ class BasePlatformAdapter(ABC):
 
             # Determine overall success for the processing hook
             processing_ok = delivery_succeeded if delivery_attempted else not bool(response)
+            _callback_generation = getattr(
+                interrupt_event,
+                "_hermes_run_generation",
+                None,
+            )
+            await self._finish_delivery_success_callback(
+                session_key,
+                generation=_callback_generation,
+                delivered=processing_ok,
+            )
             await self._run_processing_hook(
                 "on_processing_complete",
                 event,
@@ -5328,6 +5408,13 @@ class BasePlatformAdapter(ABC):
                 interrupt_event,
                 "_hermes_run_generation",
                 None,
+            )
+            # A failed/cancelled path never reaches the successful-delivery gate
+            # above. Drop its one-shot callback here without invoking it so stale
+            # observe state cannot be released by a later turn.
+            self.pop_delivery_success_callback(
+                session_key,
+                generation=_callback_generation,
             )
             if hasattr(self, "pop_post_delivery_callback"):
                 _post_cb = self.pop_post_delivery_callback(

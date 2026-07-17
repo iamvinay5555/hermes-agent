@@ -35,9 +35,36 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Literal, Optional
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class MemoryActivity:
+    operation_id: str
+    turn_id: str
+    provider: str
+    operation: Literal["recall", "observe"]
+    phase: Literal["started", "completed", "failed"]
+    session_id: str
+    status: Optional[str] = None
+    error_category: Optional[str] = None
+    latency_ms: Optional[float] = None
+    recalled_count: Optional[int] = None
+    created: Optional[int] = None
+    reinforced: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class MemoryActivityContext:
+    operation_id: str
+    turn_id: str
+    session_id: str
+
+
+MemoryActivityCallback = Callable[[MemoryActivity], None]
 
 
 class MemoryProvider(ABC):
@@ -130,6 +157,11 @@ class MemoryProvider(ABC):
         completed turn, including any assistant tool calls and tool results.
         Providers that do not need raw turn context can ignore it.
         """
+
+    def set_activity_callback(
+        self, callback: Optional[MemoryActivityCallback]
+    ) -> None:
+        """Optional presentation callback; default is a silent no-op."""
 
     @abstractmethod
     def get_tool_schemas(self) -> List[Dict[str, Any]]:

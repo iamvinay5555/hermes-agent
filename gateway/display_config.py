@@ -58,6 +58,9 @@ _GLOBAL_DEFAULTS: dict[str, Any] = {
     # live, just cleaned up after success so the chat doesn't fill up with
     # stale breadcrumbs. Failed runs leave bubbles in place as breadcrumbs.
     "cleanup_progress": False,
+    # Presentation-only memory lifecycle surface. Off by default; rollout is
+    # an explicit per-platform opt-in and remains independent of tool progress.
+    "memory_activity": False,
 }
 
 # ---------------------------------------------------------------------------

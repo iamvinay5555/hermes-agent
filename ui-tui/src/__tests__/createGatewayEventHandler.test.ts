@@ -205,6 +205,78 @@ describe('createGatewayEventHandler', () => {
     expect(ctx.system.sys).not.toHaveBeenCalled()
   })
 
+  it('renders memory activity without persisting it to the transcript', () => {
+    const appended: Msg[] = []
+    const ctx = buildCtx(appended)
+    const onEvent = createGatewayEventHandler(ctx)
+
+    const base = {
+      operation_id: 'op-1',
+      turn_id: 'turn-1',
+      provider: 'jas0',
+      operation: 'recall' as const,
+      session_id: 'session-1'
+    }
+
+    onEvent({ payload: { ...base, phase: 'started' }, type: 'memory.activity' })
+    onEvent({
+      payload: { ...base, latency_ms: 12, phase: 'completed', recalled_count: 2, status: 'ok' },
+      type: 'memory.activity'
+    })
+
+    expect(getTurnState().activity.map(item => item.text)).toEqual([
+      'jas0 recalling memory…',
+      'jas0 recalled 2 memories · 12ms'
+    ])
+    expect(appended).toEqual([])
+    expect(ctx.system.sys).not.toHaveBeenCalled()
+  })
+
+  it('holds observe completion until message.complete and settles by operation id', () => {
+    const appended: Msg[] = []
+    const onEvent = createGatewayEventHandler(buildCtx(appended))
+
+    const base = {
+      turn_id: 'turn-1',
+      provider: 'jas0',
+      operation: 'observe' as const,
+      session_id: 'session-1'
+    }
+
+    onEvent({ payload: {}, type: 'message.start' })
+    onEvent({
+      payload: { ...base, operation_id: 'op-a', phase: 'completed', status: 'changed', created: 1, reinforced: 0 },
+      type: 'memory.activity'
+    })
+    onEvent({
+      payload: { ...base, operation_id: 'op-b', phase: 'completed', status: 'no_change', created: 0, reinforced: 0 },
+      type: 'memory.activity'
+    })
+    expect(getTurnState().activity).toEqual([])
+
+    onEvent({ payload: { text: 'answer' }, type: 'message.complete' })
+    expect(getTurnState().activity.map(item => item.text)).toEqual([
+      'jas0 memory changed · 1 new · 0 reinforced',
+      'jas0 memory no_change · 0 new · 0 reinforced'
+    ])
+    expect(appended.some(msg => msg.text.includes('jas0 memory'))).toBe(false)
+  })
+
+  it('clears stale pending observe activity when the next message starts', () => {
+    const onEvent = createGatewayEventHandler(buildCtx([]))
+    onEvent({ payload: {}, type: 'message.start' })
+    onEvent({
+      payload: {
+        operation_id: 'stale', turn_id: 'old', provider: 'jas0', operation: 'observe',
+        phase: 'completed', session_id: 'session-1', status: 'buffered'
+      },
+      type: 'memory.activity'
+    })
+    onEvent({ payload: {}, type: 'message.start' })
+    onEvent({ payload: { text: 'new answer' }, type: 'message.complete' })
+    expect(getTurnState().activity.map(item => item.text).some(text => text.includes('queued this turn'))).toBe(false)
+  })
+
   it('clears the visible todo list when the todo tool returns an empty list', () => {
     const appended: Msg[] = []
     const todos = [{ content: 'Boil water', id: 'boil', status: 'in_progress' }]

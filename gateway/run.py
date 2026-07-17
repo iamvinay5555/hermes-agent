@@ -2967,6 +2967,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         self.delivery_router = DeliveryRouter(self.config)
         self._running = False
         self._gateway_loop: Optional[asyncio.AbstractEventLoop] = None
+        from gateway.memory_activity_registry import MemoryActivityRegistry
+        self._memory_activity_registry = MemoryActivityRegistry(
+            max_entries=64,
+            ttl_seconds=900.0,
+            max_events_per_turn=8,
+        )
+        self._memory_activity_delivery_lock = asyncio.Lock()
+        self._memory_activity_sources: "OrderedDict[tuple[str, str, str, str], Any]" = OrderedDict()
         self._shutdown_event = asyncio.Event()
         self._exit_cleanly = False
         self._exit_with_failure = False
@@ -17507,6 +17515,120 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _memory_activity_route(source: SessionSource, session_id: str) -> tuple[str, str, str, str]:
+        """Return the privacy-safe route identity frozen by the Phase 1 contract."""
+        return (
+            _gateway_platform_value(source.platform),
+            str(source.chat_id),
+            str(source.thread_id or ""),
+            str(session_id),
+        )
+
+    def _remember_memory_activity_source(
+        self,
+        route: tuple[str, str, str, str],
+        source: SessionSource,
+    ) -> None:
+        sources = self._memory_activity_sources
+        sources[route] = source
+        sources.move_to_end(route)
+        while len(sources) > 64:
+            sources.popitem(last=False)
+
+    async def _render_memory_activity_update(self, update, *, mode: str) -> None:
+        """Send or edit one non-conversational memory bubble on the gateway loop."""
+        route = update.route
+        source = self._memory_activity_sources.get(route)
+        if source is None:
+            return
+        adapter = self._adapter_for_source(source)
+        if adapter is None:
+            return
+        text = self._memory_activity_registry.render(route, update.turn_id, mode=mode)
+        if not text:
+            return
+        metadata = _non_conversational_metadata(
+            self._thread_metadata_for_source(source),
+            platform=source.platform,
+        )
+        message_id = self._memory_activity_registry.message_id(route, update.turn_id)
+        try:
+            if message_id:
+                result = await adapter.edit_message(
+                    source.chat_id,
+                    message_id,
+                    text,
+                    finalize=True,
+                    metadata=metadata,
+                )
+                if getattr(result, "success", False) and getattr(result, "message_id", None):
+                    self._memory_activity_registry.set_message_id(
+                        route, update.turn_id, str(result.message_id)
+                    )
+                return
+            result = await adapter.send(
+                source.chat_id,
+                text,
+                metadata=metadata,
+            )
+            if getattr(result, "success", False) and getattr(result, "message_id", None):
+                self._memory_activity_registry.set_message_id(
+                    route, update.turn_id, str(result.message_id)
+                )
+        except Exception:
+            # Adapter failures may include private rendered activity details.
+            logger.debug("memory activity presentation failed (details suppressed)")
+
+    async def _present_memory_activity(
+        self,
+        source: SessionSource,
+        session_id: str,
+        mode: str,
+        activity: Any,
+    ) -> None:
+        """Record and render an activity event without affecting the agent turn."""
+        if mode not in {"on", "verbose"}:
+            return
+        turn_id = str(
+            activity.get("turn_id", "")
+            if isinstance(activity, dict)
+            else getattr(activity, "turn_id", "")
+        )
+        activity_session_id = str(
+            activity.get("session_id", session_id)
+            if isinstance(activity, dict)
+            else getattr(activity, "session_id", session_id)
+        )
+        if not turn_id:
+            return
+        route = self._memory_activity_registry.route_for(turn_id, activity_session_id)
+        if route is None:
+            route = self._memory_activity_route(source, activity_session_id)
+            self._remember_memory_activity_source(route, source)
+        async with self._memory_activity_delivery_lock:
+            update = self._memory_activity_registry.record(route, activity)
+            if update is not None:
+                await self._render_memory_activity_update(update, mode=mode)
+
+    async def _mark_memory_activity_final_delivered(
+        self,
+        source: SessionSource,
+        session_id: str,
+        turn_id: str,
+        mode: str,
+    ) -> None:
+        """Release pending observe state only after proven final delivery."""
+        if mode not in {"on", "verbose"} or not turn_id:
+            return
+        route = self._memory_activity_registry.route_for(turn_id, session_id)
+        if route is None:
+            return
+        async with self._memory_activity_delivery_lock:
+            update = self._memory_activity_registry.mark_final_delivered(route, turn_id)
+            if update is not None and update.message_id:
+                await self._render_memory_activity_update(update, mode=mode)
+
     async def _run_agent(
         self,
         message: str,
@@ -17762,6 +17884,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             if _env_tp and not _tool_progress_configured
             else (_resolved_tp or _env_tp or "all")
         )
+        _raw_memory_activity = resolve_display_setting(
+            user_config,
+            platform_key,
+            "memory_activity",
+            False,
+        )
+        if isinstance(_raw_memory_activity, str):
+            _memory_activity_mode = _raw_memory_activity.strip().lower()
+        else:
+            _memory_activity_mode = "on" if _raw_memory_activity else "off"
+        if _memory_activity_mode not in {"on", "verbose"}:
+            _memory_activity_mode = "off"
+        # Phase 1 gateway rendering is Telegram-only. TUI receives the typed
+        # memory.activity event through tui_gateway/server.py instead.
+        if _gateway_platform_value(source.platform) != "telegram":
+            _memory_activity_mode = "off"
+        _memory_activity_turn_id: List[Optional[str]] = [None]
         # Tool progress grouping: "accumulate" (edit one bubble) or "separate" (one msg per tool)
         progress_grouping = resolve_display_setting(user_config, platform_key, "tool_progress_grouping") or "accumulate"
         from gateway.status_phrases import choose_status_phrase, resolve_status_phrase_catalog
@@ -19134,6 +19273,63 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             agent.notice_callback = _notice_callback_sync
             agent.notice_clear_callback = None
             agent.event_callback = _event_callback_sync
+
+            manager = getattr(agent, "_memory_manager", None)
+            if manager is not None and hasattr(manager, "set_activity_callback"):
+                if _memory_activity_mode == "off":
+                    manager.set_activity_callback(None)
+                else:
+                    def _memory_activity_callback(activity: Any) -> None:
+                        turn_id = str(
+                            activity.get("turn_id", "")
+                            if isinstance(activity, dict)
+                            else getattr(activity, "turn_id", "")
+                        )
+                        operation = (
+                            activity.get("operation", "")
+                            if isinstance(activity, dict)
+                            else getattr(activity, "operation", "")
+                        )
+                        phase = (
+                            activity.get("phase", "")
+                            if isinstance(activity, dict)
+                            else getattr(activity, "phase", "")
+                        )
+                        # Pin the delivery latch to this turn's recall start.
+                        # A late observe completion from the previous turn may
+                        # legitimately arrive after this callback is replaced;
+                        # it must not retarget the new turn's final-delivery gate.
+                        if turn_id and operation == "recall" and phase == "started":
+                            _memory_activity_turn_id[0] = turn_id
+                        safe_schedule_threadsafe(
+                            self._present_memory_activity(
+                                source,
+                                session_id,
+                                _memory_activity_mode,
+                                activity,
+                            ),
+                            _loop_for_step,
+                            logger=logger,
+                            log_message="memory activity scheduling error",
+                        )
+
+                    manager.set_activity_callback(_memory_activity_callback)
+                    if (
+                        _status_adapter is not None
+                        and session_key
+                        and hasattr(_status_adapter, "register_delivery_success_callback")
+                    ):
+                        _status_adapter.register_delivery_success_callback(
+                            session_key,
+                            lambda: self._mark_memory_activity_final_delivered(
+                                source,
+                                session_id,
+                                _memory_activity_turn_id[0] or "",
+                                _memory_activity_mode,
+                            ),
+                            generation=run_generation,
+                        )
+
             agent.reasoning_config = reasoning_config
             agent.service_tier = self._service_tier
             agent.request_overrides = turn_route.get("request_overrides") or {}
@@ -20588,14 +20784,27 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 "Queued follow-up for session %s: final stream delivery not confirmed; sending first response before continuing.",
                                 session_key or "?",
                             )
-                            await adapter.send(
+                            _send_result = await adapter.send(
                                 source.chat_id,
                                 first_response,
                                 metadata=_status_thread_metadata,
                             )
+                            if getattr(_send_result, "success", False):
+                                await self._mark_memory_activity_final_delivered(
+                                    source,
+                                    session_id,
+                                    _memory_activity_turn_id[0] or "",
+                                    _memory_activity_mode,
+                                )
                         except Exception as e:
                             logger.warning("Failed to send first response before queued message: %s", e)
                     elif first_response:
+                        await self._mark_memory_activity_final_delivered(
+                            source,
+                            session_id,
+                            _memory_activity_turn_id[0] or "",
+                            _memory_activity_mode,
+                        )
                         logger.info(
                             "Queued follow-up for session %s: skipping resend because final streamed delivery was confirmed.",
                             session_key or "?",
@@ -20817,19 +21026,33 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _content_delivered,
                 )
                 response["already_sent"] = True
+                await self._mark_memory_activity_final_delivered(
+                    source,
+                    session_id,
+                    _memory_activity_turn_id[0] or "",
+                    _memory_activity_mode,
+                )
             elif not _is_empty_sentinel and _transformed and _sc is not None:
                 # Plugin hooks transformed the response after streaming — edit the
                 # existing streamed message instead of sending a duplicate.
                 _sc_msg_id = _sc.message_id
                 if _sc_msg_id:
                     try:
-                        await _sc.adapter.edit_message(
+                        _edit_result = await _sc.adapter.edit_message(
                             chat_id=source.chat_id,
                             message_id=_sc_msg_id,
                             content=response["final_response"],
                             finalize=True,
                         )
+                        if not getattr(_edit_result, "success", False):
+                            raise RuntimeError("final transformed edit was not delivered")
                         response["already_sent"] = True
+                        await self._mark_memory_activity_final_delivered(
+                            source,
+                            session_id,
+                            _memory_activity_turn_id[0] or "",
+                            _memory_activity_mode,
+                        )
                         logger.info(
                             "Edited streamed message %s for session %s to include plugin-transformed content.",
                             _sc_msg_id, session_key or "?",

@@ -1607,6 +1607,11 @@ def _start_agent_build(sid: str, session: dict) -> None:
                     "review.summary", _sid, {"text": str(message)}
                 )
                 agent.memory_notifications = _load_memory_notifications()
+                manager = getattr(agent, "_memory_manager", None)
+                if manager is not None and hasattr(manager, "set_activity_callback"):
+                    manager.set_activity_callback(
+                        lambda activity, _sid=sid: _on_memory_activity(_sid, activity)
+                    )
             except Exception:
                 pass
             # Hydrate credits notices at session OPEN (not just on the first
@@ -3873,6 +3878,27 @@ def _tool_summary(name: str, result: str, duration_s: float | None) -> str | Non
     return f"{text}{suffix}" if text else None
 
 
+def _on_memory_activity(sid: str, activity: object) -> None:
+    """Forward only the frozen public activity schema to the TUI transport."""
+    allowed = (
+        "operation_id", "turn_id", "provider", "operation", "phase",
+        "session_id", "status", "error_category", "latency_ms",
+        "recalled_count", "created", "reinforced",
+    )
+    if isinstance(activity, dict):
+        source = dict(activity)
+        payload = {key: source[key] for key in allowed if key in source}
+    else:
+        payload = {
+            key: value
+            for key in allowed
+            if (value := getattr(activity, key, None)) is not None
+        }
+    required = {"operation_id", "turn_id", "provider", "operation", "phase", "session_id"}
+    if required.issubset(payload):
+        _emit("memory.activity", sid, payload)
+
+
 def _on_tool_start(sid: str, tool_call_id: str, name: str, args: dict):
     session = _sessions.get(sid)
     if session is not None:
@@ -5059,6 +5085,11 @@ def _init_session(
         # messaging gateway and CLI do — otherwise the review always behaved as
         # "on" on the TUI/desktop and a user who set "off" was ignored.
         agent.memory_notifications = _load_memory_notifications()
+        manager = getattr(agent, "_memory_manager", None)
+        if manager is not None and hasattr(manager, "set_activity_callback"):
+            manager.set_activity_callback(
+                lambda activity, _sid=sid: _on_memory_activity(_sid, activity)
+            )
     except Exception:
         # Bare AIAgents that don't expose the attribute (unlikely, but keep
         # session startup resilient).
